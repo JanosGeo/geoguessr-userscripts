@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GeoGuessr Profile – Best/Worst Countries
 // @namespace    http://tampermonkey.net/
-// @version      0.3.0
+// @version      0.3.1
 // @description  Show a player's best and worst countries on their profile page, below the level progressbar
 // @author       JanosGeo
 // @match        https://www.geoguessr.com/user/*
@@ -9,12 +9,22 @@
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=geoguessr.com
 // @grant        none
 // @license      MIT
+// @downloadURL https://update.greasyfork.org/scripts/551343/GeoGuessr%20Profile%20%E2%80%93%20BestWorst%20Countries.user.js
+// @updateURL https://update.greasyfork.org/scripts/551343/GeoGuessr%20Profile%20%E2%80%93%20BestWorst%20Countries.meta.js
 // ==/UserScript==
+
+// Update 0.3.1: Insert the box only after React has hydrated the profile, and put it back if a later render removes it.
 
 // Update 0.3.0: Adapt to new profile page by Geoguessr. The current position is TBD, it might change once other scripts that I personally use
 // have decided on their placements (specifically: head-to-head duel statistics script).
 
 // Update 0.2.0: Change how flags are generated - should work on more browsers than Firefox now
+
+const ANCHOR_SELECTOR = '[class*="_levelProgressRoot_"]';
+
+let placementObserver = null;
+let loadGeneration = 0;
+let latestData = null;
 
 function checkURL() {
   return (
@@ -26,7 +36,7 @@ function checkURL() {
 async function fetchBestCountries(profileId) {
   try {
     const res = await fetch(
-      `${location.origin}/api/v4/ranked-system/progress/${profileId}`
+      `${location.origin}/api/v4/ranked-system/progress/${profileId}`,
     );
     return res.json();
   } catch (err) {
@@ -55,40 +65,58 @@ function placeholderFlag(count = 3) {
 /*  UI Rendering                                                      */
 /* ------------------------------------------------------------------ */
 
+function renderPlaceholders(box) {
+  box.innerHTML = `
+    <div id="best-country-display"><strong>Best: ${placeholderFlag()}</strong></div>
+    <div id="worst-country-display"><strong>Worst: ${placeholderFlag()}</strong></div>
+  `;
+}
+
 function createBox() {
   const box = document.createElement("div");
   box.id = "best-worst-countries-box";
   box.style = `
-    padding:10px 20px 10px 10px;
+    width:100%;
+    box-sizing:border-box;
+    padding:10px 20px;
     border:2px solid #000;
     border-radius:5px;
     font-size:20px;
     display:flex;
     align-items:center;
+    justify-content:center;
     gap:3rem;
     background-color:#1c163a;
   `;
-  box.innerHTML = `
-    <div id="best-country-display"><strong>Best: ${placeholderFlag()}</strong></div>
-    <div id="worst-country-display"><strong>Worst: ${placeholderFlag()}</strong></div>
-  `;
+  renderPlaceholders(box);
   return box;
 }
 
-function showPlaceholders() {
-  const multiplayerBox = document.querySelector(
-    '[class^="level-progress-bar_trackContainer"]'
-  );
-  if (!multiplayerBox) return;
+function placeBox(anchor) {
+  const parent = anchor.parentNode;
+  if (!parent) return null;
 
-  const old = document.getElementById("best-worst-countries-box");
-  if (old) old.remove();
+  let box = document.getElementById("best-worst-countries-box");
+  const created = !box;
+  if (!box) box = createBox();
 
-  const container = createBox();
-  multiplayerBox.parentNode.insertBefore(container, multiplayerBox.nextSibling);
+  if (box.parentNode !== parent || box.previousElementSibling !== anchor) {
+    parent.insertBefore(box, anchor.nextSibling);
+  }
+  if (created && latestData) updateBox(latestData);
+  return box;
+}
+
+function showPlaceholders(anchor) {
+  latestData = null;
+  const box = placeBox(anchor);
+  if (!box) return;
+  renderPlaceholders(box);
+  watchPlacement();
 }
 
 function updateBox(data) {
+  latestData = data;
   const bestDisplay = document.getElementById("best-country-display");
   const worstDisplay = document.getElementById("worst-country-display");
   if (!bestDisplay || !worstDisplay) return;
@@ -121,23 +149,129 @@ function waitForElement(selector) {
   });
 }
 
+function reactProperty(node, prefix) {
+  if (!node) return null;
+  const keys = Object.keys(node);
+  for (let i = 0; i < keys.length; i++) {
+    if (keys[i].startsWith(prefix)) return node[keys[i]];
+  }
+  return null;
+}
+
+function hasReactFiber(node) {
+  return (
+    reactProperty(node, "__reactFiber$") !== null ||
+    reactProperty(node, "__reactInternalInstance$") !== null
+  );
+}
+
+function reactRoot(node) {
+  let current = node;
+  while (current) {
+    const container = reactProperty(current, "__reactContainer$");
+    if (container?.current?.memoizedState) return container;
+    if (container?.stateNode?.current) return container.stateNode;
+    current = current.parentNode;
+  }
+  return null;
+}
+
+function insideDehydratedBoundary(node) {
+  let fiber =
+    reactProperty(node, "__reactFiber$") ||
+    reactProperty(node, "__reactInternalInstance$");
+  while (fiber) {
+    if (fiber.memoizedState?.dehydrated) return true;
+    fiber = fiber.return;
+  }
+  return false;
+}
+
+// The profile HTML is server-rendered. Inserting the box before React claims
+// those nodes makes hydration fail (minified error #418) and React then
+// deletes the box while client-rendering the tree.
+function anchorReady(anchor) {
+  if (!anchor?.isConnected || !hasReactFiber(anchor)) return false;
+  if (insideDehydratedBoundary(anchor)) return false;
+  const root = reactRoot(anchor);
+  if (!root) return false;
+  return root.current?.memoizedState?.isDehydrated !== true;
+}
+
+function waitUntilHydrated(generation) {
+  const started = performance.now();
+  return new Promise((resolve) => {
+    const check = () => {
+      if (generation !== loadGeneration) {
+        resolve();
+        return;
+      }
+      const anchor = document.querySelector(ANCHOR_SELECTOR);
+      const timedOut = performance.now() - started > 5000;
+      if (timedOut || anchorReady(anchor)) {
+        setTimeout(resolve, 0);
+        return;
+      }
+      setTimeout(check, 50);
+    };
+    check();
+  });
+}
+
+function watchPlacement() {
+  placementObserver?.disconnect();
+  placementObserver = new MutationObserver(() => {
+    if (!checkURL()) return;
+    const anchor = document.querySelector(ANCHOR_SELECTOR);
+    const box = document.getElementById("best-worst-countries-box");
+    if (box && anchor && box.previousElementSibling === anchor) return;
+    if (!anchorReady(anchor)) return;
+    placeBox(anchor);
+  });
+  placementObserver.observe(document.body, { childList: true, subtree: true });
+}
+
+function removeBox() {
+  placementObserver?.disconnect();
+  placementObserver = null;
+  latestData = null;
+  document.getElementById("best-worst-countries-box")?.remove();
+}
+
 /* ------------------------------------------------------------------ */
 /*  Main logic                                                        */
 /* ------------------------------------------------------------------ */
 
 async function loadProfileData() {
-  if (!checkURL()) return;
+  const generation = ++loadGeneration;
 
-  await waitForElement('[class^="level-progress-bar_trackContainer"]');
+  if (!checkURL()) {
+    removeBox();
+    return;
+  }
+
+  placementObserver?.disconnect();
+  placementObserver = null;
+
+  await waitForElement(ANCHOR_SELECTOR);
+  if (generation !== loadGeneration || !checkURL()) return;
+
+  await waitUntilHydrated(generation);
+  if (generation !== loadGeneration || !checkURL()) return;
+
+  const anchor = document.querySelector(ANCHOR_SELECTOR);
+  if (!anchor) return;
 
   const profileLink = location.pathname.includes("/me/profile")
-    ? document.querySelector('[name="copy-link"]').value
+    ? document.querySelector('[name="copy-link"]')?.value
     : location.href;
+  if (!profileLink) return;
   const profileId = profileLink.split("/").pop();
 
-  showPlaceholders(); // Show placeholder UI first
+  showPlaceholders(anchor);
   const data = await fetchBestCountries(profileId);
-  if (data) updateBox(data);
+  if (generation !== loadGeneration || !data) return;
+  updateBox(data);
 }
 
 /* ------------------------------------------------------------------ */
